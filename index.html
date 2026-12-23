@@ -378,7 +378,10 @@ function buzz(good) {
 }
 
 // ---------- Start ----------
-if (!API || !KEY) {
+if (API && /\/dev$/.test(API)) {
+  say('This link is out of date', 'bad');
+  sub('Open the newest PHONE_LINK from your Sheet (Settings tab) on this phone. If you saved the page to your home screen, delete that icon and add it again from the new link.');
+} else if (!API || !KEY) {
   say('Not set up yet', 'bad');
   sub('Open the link from your Sheet (Locator > 3. Show my scan page link) once on this phone.');
 } else {
