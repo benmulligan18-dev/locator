@@ -106,6 +106,10 @@ if (API && KEY && !location.hash) {
 }
 
 var tab = 'move', hand = [], snap = { items: [], locations: [], needsLook: [] }, selSale = null;
+// Keep the last list from the Sheet on the phone, so a reload with no signal (like at the storage unit) still knows every label.
+try { var savedSnap = JSON.parse(localStorage.getItem('snap') || 'null'); if (savedSnap && savedSnap.items) snap = savedSnap; } catch (e) {}
+var retryTimer = null;
+var haveList = !!(savedSnap && savedSnap.items), lastLocalChange = 0, lastMoveAt = 0, lastMoveDest = '';
 var queue = JSON.parse(localStorage.getItem('queue') || '[]'), sending = false;
 var lastCode = '', lastAt = 0;
 
@@ -117,13 +121,26 @@ function api(body) {
 }
 function refresh() {
   if (!API) return Promise.resolve();
+  var askedAt = Date.now();
   return api({ action: 'snapshot' }).then(function (s) {
-    if (s.ok) { snap = s; render(); if (tab === 'stock') renderStock(); } else say(s.error, 'bad');
+    if (!s.ok) { say(s.error, 'bad'); return; }
+    // A move still waiting to send, or one made after this list was asked for, would be undone by it.
+    if (queue.length || sending || askedAt < lastLocalChange) return;
+    snap = s; haveList = true;
+    try { localStorage.setItem('snap', JSON.stringify(s)); } catch (e) {}
+    if (selSale) selSale = snap.needsLook.filter(function (x) { return x.row === selSale.row; })[0] || null;
+    render(); if (tab === 'stock') renderStock();
   }).catch(function () { say('No signal. Moves are saved and will send later.', 'warn'); });
 }
+function loadQueue() { try { queue = JSON.parse(localStorage.getItem('queue') || '[]'); } catch (e) { queue = []; } }
 function enqueue(op, label) {
-  op.label = label; queue.push(op); saveQueue(); pump();
+  // Another tab of this page may have added scans too, so start from what's saved.
+  loadQueue();
+  op.label = label; op.qid = Date.now() + '-' + Math.random().toString(36).slice(2, 7); // not "id": that holds the pair label
+  lastLocalChange = Date.now();
+  queue.push(op); saveQueue(); pump();
 }
+window.addEventListener('storage', function (e) { if (e.key === 'queue') { loadQueue(); saveQueue(); } });
 function saveQueue() {
   localStorage.setItem('queue', JSON.stringify(queue));
   var q = document.getElementById('queue');
@@ -131,15 +148,38 @@ function saveQueue() {
   q.textContent = queue.length + ' waiting to send' + (sending ? '...' : '. Tap to retry.');
   q.onclick = pump;
 }
+function later(ms) {
+  if (retryTimer) return;
+  retryTimer = setTimeout(function () { retryTimer = null; pump(); }, ms);
+}
 function pump() {
+  loadQueue();
   if (sending || !queue.length) return;
   sending = true; saveQueue();
   var op = queue[0];
   api(Object.assign({}, op)).then(function (r) {
-    queue.shift(); sending = false; saveQueue();
-    if (!r.ok) { say(op.label + ' failed: ' + r.error, 'bad'); buzz(false); }
+    if (!r.ok && (r.code === 'key' || r.code === 'busy')) {
+      // Nothing was saved, so keep this scan and every one after it.
+      sending = false; saveQueue();
+      say(r.code === 'key' ? 'This link is out of date' : 'Sheet is busy, trying again', r.code === 'key' ? 'bad' : 'warn');
+      sub(r.code === 'key' ? r.error : '');
+      if (r.code === 'busy') later(5000);
+      return;
+    }
+    loadQueue();
+    // Remove the op just sent. Older saved ops have no qid, so those are matched by their content.
+    var gone = false;
+    queue = queue.filter(function (o) {
+      if (gone) return true;
+      if (op.qid ? o.qid === op.qid : JSON.stringify(o) === JSON.stringify(op)) { gone = true; return false; }
+      return true;
+    });
+    sending = false; saveQueue();
+    if (!r.ok) { say(op.label + ' failed', 'bad'); sub(r.error); buzz(false); }
+    else if (r.skipped && r.skipped.length) { say(r.skipped.length + ' not moved', 'warn'); sub(r.skipped.join(', ') + (r.skipped.length === 1 ? ' was' : ' were') + ' already shipped or moved since by another phone.'); }
+    else if (r.note) { say('Shipped', 'ok'); sub(r.note); }
     if (queue.length) pump(); else refresh();
-  }).catch(function () { sending = false; saveQueue(); setTimeout(pump, 15000); });
+  }).catch(function () { sending = false; saveQueue(); later(15000); });
 }
 
 // ---------- Lookups on the saved copy ----------
@@ -155,14 +195,17 @@ function kindOf(code) {
 }
 function nameOf(code) {
   var i = item(code); if (i) return i.name + (i.size ? ' (' + i.size + ')' : '');
-  var l = loc(code); if (l) return l.where || l.name;
+  var l = loc(code); if (l) return (l.type === 'Box' && !l.in) ? l.name : (l.where || l.name);
   if (/^B\d{3}$/.test(code)) return 'Box ' + code.slice(1);
   return code;
 }
-function contents(code) {
+function contents(code, seen) {
+  seen = seen || {};
+  if (seen[code]) return [];
+  seen[code] = true;
   var inside = snap.items.filter(function (i) { return i.in === code; });
   snap.locations.filter(function (l) { return l.in === code; }).forEach(function (b) {
-    inside = inside.concat(snap.items.filter(function (i) { return i.in === b.id; }));
+    inside = inside.concat(contents(b.id, seen));
   });
   return inside;
 }
@@ -170,8 +213,12 @@ function contents(code) {
 // ---------- Scanning ----------
 function onCode(raw) {
   var code = String(raw).trim().toUpperCase();
+  if (!code) return;
+  if (!API || !KEY) { say('Not set up yet', 'bad'); sub('Open the link from your Sheet (Settings tab, PHONE_LINK) on this phone first.'); return; }
+  if (document.getElementById('addDlg').open) return; // finish naming this pair first
   var now = Date.now();
-  if (code === lastCode && now - lastAt < 2500) return;
+  // The camera keeps seeing a label while it's held up, so the same label counts once until another is scanned.
+  if (code === lastCode && now - lastAt < 8000) { lastAt = now; return; }
   lastCode = code; lastAt = now;
   if (tab === 'move') moveScan(code);
   else if (tab === 'ship') shipScan(code);
@@ -181,36 +228,54 @@ function onCode(raw) {
 function moveScan(code) {
   var k = kindOf(code);
   if (k === 'unknown') { say(code + ' is not a locator label.', 'bad'); buzz(false); return; }
-  if (k === 'newitem') { openAdd(code); return; }
+  if (k === 'newitem') {
+    if (!haveList) { say('No list on this phone yet', 'warn'); sub('Open this page once where there is signal, so it can load your stock. Then scans work anywhere.'); buzz(false); return; }
+    openAdd(code); return;
+  }
   if (k === 'place' || (k === 'box' && hand.length && hand.every(function (h) { return h.kind === 'item'; }))) {
     if (!hand.length) { say(nameOf(code), ''); sub('Hand is empty. Scan pairs or a box first.'); return; }
     var codes = hand.map(function (h) { return h.code; });
-    enqueue({ action: 'move', codes: codes, dest: code }, 'Move to ' + nameOf(code));
+    enqueue({ action: 'move', codes: codes, dest: code, at: Date.now() }, 'Move to ' + nameOf(code));
     applyMove(codes, code);
-    say(codes.length + ' moved to ' + nameOf(code), 'ok'); sub(''); buzz(true);
-    hand = []; render(); return;
+    say(codes.length + ' moved to ' + nameOf(code), 'ok'); buzz(true);
+    hand = []; lastCode = ''; lastMoveAt = Date.now(); lastMoveDest = code; render(); return;
   }
   if (hand.some(function (h) { return h.code === code; })) { say('Already in hand', 'warn'); return; }
+  var holdingBox = hand.some(function (h) { return h.kind === 'box'; });
   var i = item(code);
   if (i && i.status !== 'In stock') { say(code + ' is ' + i.status.toLowerCase(), 'warn'); sub('Picked up anyway.'); }
   hand.push({ code: code, kind: k });
+  var n = contents(code).length;
+  if (k === 'box' && hand.length === 1 && code !== lastMoveDest && Date.now() - lastMoveAt < 4000) {
+    // Right after a move the camera often catches the box next to it.
+    say('Picked up ' + nameOf(code) + '. On purpose?', 'warn');
+    sub('If not, tap Clear. Otherwise scan the shelf row or area it goes to.');
+    buzz(false); render(); return;
+  }
   say('Picked up ' + nameOf(code), 'ok');
-  sub(k === 'box' ? contents(code).length + ' items inside. Now scan a shelf row or area.' : 'Scan more, or scan the box, shelf row or area it goes to.');
+  sub(k === 'box' ? (holdingBox ? 'Both boxes move together. Boxes can\'t go inside boxes, so scan a shelf row or area.' : n + (n === 1 ? ' item' : ' items') + ' inside. Now scan a shelf row or area.') : 'Scan more, or scan the box, shelf row or area it goes to.');
   buzz(true); render();
 }
 
 function applyMove(codes, dest) {
+  var destName = nameOf(dest);
+  if (/^B\d{3}$/.test(dest) && !loc(dest)) snap.locations.push({ id: dest, name: 'Box ' + dest.slice(1), type: 'Box', in: '', where: 'Box not placed' });
   codes.forEach(function (c) {
-    var i = item(c); if (i) { i.in = dest; i.where = nameOf(dest); }
-    var l = loc(c); if (l) { l.in = dest; }
+    var i = item(c); if (i) { i.in = dest; i.where = destName; }
+    var l = loc(c);
+    if (!l && /^B\d{3}$/.test(c)) { l = { id: c, name: 'Box ' + c.slice(1), type: 'Box', in: '', where: '' }; snap.locations.push(l); }
+    if (l) {
+      l.in = dest; l.where = destName + ' > ' + l.name;
+      snap.items.forEach(function (x) { if (x.in === c) x.where = l.where; });
+    }
   });
 }
 
 function shipScan(code) {
   var i = item(code);
+  if (!i && !haveList) { say('No list on this phone yet', 'warn'); sub('Open this page once where there is signal, so it can load your stock.'); return; }
   if (!i) { say(kindOf(code) === 'newitem' ? code + ' is not in stock. It was never added, or it already shipped.' : 'Scan the pair label, not a box or shelf.', 'bad'); buzz(false); return; }
-  if (selSale) {
-    if (i.status !== 'In stock') { say(code + ' is ' + i.status.toLowerCase() + '. Pick another pair.', 'bad'); buzz(false); return; }
+  if (selSale && i.status === 'In stock') {
     enqueue({ action: 'ship', id: code, saleRow: selSale.row }, 'Ship ' + code);
     snap.needsLook = snap.needsLook.filter(function (s) { return s !== selSale; });
     selSale = null;
@@ -220,6 +285,7 @@ function shipScan(code) {
     enqueue({ action: 'ship', id: code }, 'Ship ' + code);
   }
   snap.items = snap.items.filter(function (x) { return x.id !== code; });
+  hand = hand.filter(function (h) { return h.code !== code; }); // it's gone, so it can't be moved any more
   say('Scanned out: ' + i.name, 'ok'); sub('Taken out of ' + (i.where || 'its spot') + '. Pack it.'); buzz(true); render();
 }
 
@@ -232,11 +298,10 @@ function findScan(code) {
       (i.status === 'In stock' ? '<button class="small" onclick="markSold(\'' + code + '\')">Mark sold (sold in person)</button>' : '');
   } else if (k === 'box' || k === 'place') {
     var list = contents(code);
-    box.innerHTML = '<div class="big">' + esc(nameOf(code)) + '</div><div class="muted">' + list.length + ' items</div>' +
+    box.innerHTML = '<div class="big">' + esc(nameOf(code)) + '</div><div class="muted">' + list.length + (list.length === 1 ? ' item' : ' items') + '</div>' +
       list.map(function (x) { return '<div class="row"><span>' + esc(x.name) + (x.size ? ' (' + esc(x.size) + ')' : '') + '</span><span class="muted">' + x.id + '</span></div>'; }).join('');
   } else {
-    var q = code.toLowerCase();
-    var hits = snap.items.filter(function (x) { return (x.name + ' ' + x.size + ' ' + x.id).toLowerCase().indexOf(q) !== -1; });
+    var hits = snap.items.filter(makeSearch(code));
     box.innerHTML = hits.length ? hits.map(function (x) { return '<div class="row"><span>' + esc(x.name) + (x.size ? ' (' + esc(x.size) + ')' : '') + '<br><span class="muted">' + esc(x.where || 'Not placed') + '</span></span><span class="muted">' + x.id + '</span></div>'; }).join('') : '<span class="muted">Nothing found for ' + esc(code) + '.</span>';
   }
 }
@@ -263,18 +328,19 @@ function addSave() {
   var name = document.getElementById('addName').value.trim();
   var size = document.getElementById('addSize').value.trim();
   var sku = document.getElementById('addSku').value.trim().toUpperCase();
-  if (!name) return;
+  if (!name) { document.getElementById('addName').placeholder = 'Type a name first, like Adidas Ultraboost black'; document.getElementById('addName').focus(); return; }
   enqueue({ action: 'add', id: addCode, name: name, size: size, sku: sku }, 'Add ' + addCode);
   snap.items.push({ id: addCode, name: name, size: size, status: 'In stock', in: '', where: 'Not placed' });
   document.getElementById('addDlg').close();
   hand.push({ code: addCode, kind: 'item' });
+  lastCode = '';
   say('Added and picked up ' + name, 'ok'); sub('Now scan the box or spot it goes in.'); buzz(true);
   addCode = null; render();
 }
 
 // ---------- Screen ----------
 function setTab(t) {
-  tab = t;
+  tab = t; lastCode = '';
   ['move', 'ship', 'find', 'stock'].forEach(function (x) {
     document.getElementById('t-' + x).className = x === t ? 'on' : '';
     document.getElementById('v-' + x).hidden = x !== t;
@@ -298,19 +364,51 @@ function render() {
     return '<div class="row"><span>' + esc(i.name) + (i.size ? ' (' + esc(i.size) + ')' : '') + '<br><span class="msg">' + esc(i.where || 'Not placed') + '</span></span><span class="muted">' + i.id + '</span></div>';
   }).join('') : '<div class="muted">Nothing to ship right now.</div>';
   document.getElementById('look').innerHTML = snap.needsLook.map(function (s, n) {
-    return '<div class="row' + (selSale === s ? ' sel' : '') + '" onclick="pickSale(' + n + ')"><span>' + esc(s.title) + '<br><span class="muted">' + esc(s.platform) + ' · ' + esc(s.logged) + '</span></span></div>';
+    return '<div class="row' + (selSale === s ? ' sel' : '') + '" onclick="pickSale(' + n + ')"><span>' + esc(s.title) + '<br><span class="muted">' + esc(s.platform) + ' · ' + esc(s.logged) + '</span></span>' +
+      '<button class="small" onclick="event.stopPropagation(); dismissSale(' + n + ')">Not in locator</button></div>';
   }).join('') || '<div class="muted">None.</div>';
 }
+// ---------- Search (Find and Stock) ----------
+// "box 14" or "B014" means Box 014 and "row 2" means shelf row 2. Short words (M, L, 9) and numbers match
+// whole words, so "m" finds size M and "014" doesn't find label P0140. Numbers aren't matched against places,
+// so "4" doesn't find everything on Row 4. "9.5" also finds W9.5, and "dc3729 500" finds DC3729-500.
+function makeSearch(raw) {
+  var q = String(raw || '').trim().toLowerCase();
+  var boxNum = null, rowNum = null, m;
+  if ((m = q.match(/\bbox\s*0*(\d{1,3})\b/) || q.match(/\bb0*(\d{1,3})\b/))) { boxNum = Number(m[1]); q = q.replace(m[0], ' '); }
+  if ((m = q.match(/\brow\s*(\d)\b/))) { rowNum = Number(m[1]); q = q.replace(m[0], ' '); }
+  var words = q.replace(/['\u2019]/g, '').replace(/[^a-z0-9.\-]+/g, ' ').trim().split(' ').filter(String);
+  var junk = !!String(raw || '').trim() && !words.length && boxNum === null && rowNum === null;
+  var spread = function (t) {
+    t = ' ' + String(t).toLowerCase().replace(/['\u2019]/g, '').replace(/[^a-z0-9.\-]+/g, ' ') + ' ';
+    return t + t.replace(/-/g, ' ') + ' ' + t.replace(/ ([a-z])([0-9])/g, ' $1 $2') + ' ' + t.replace(/([0-9])([a-z]) /g, '$1 $2 ') + ' ';
+  };
+  return function (i) {
+    if (junk) return false;
+    var where = String(i.where || '');
+    if (boxNum !== null) { var b = where.match(/Box 0*(\d+)/); if (!b || Number(b[1]) !== boxNum) return false; }
+    if (rowNum !== null) { var r = where.match(/Row (\d)/); if (!r || Number(r[1]) !== rowNum) return false; }
+    if (!words.length) return true;
+    var main = spread([i.name, i.size, i.id, i.sku, i.ebay, i.note].join(' '));
+    var all = main + spread([where, i.status].join(' '));
+    return words.every(function (w) {
+      if (/^[0-9.]+$/.test(w)) return main.indexOf(' ' + w + ' ') !== -1;
+      if (/^(men|mens|women|womens|wmns)$/.test(w)) return all.indexOf(' ' + w + ' ') !== -1; // so "mens" doesn't find womens
+      return w.length <= 2 ? all.indexOf(' ' + w + ' ') !== -1 : all.indexOf(w) !== -1;
+    });
+  };
+}
+
 // ---------- Stock list (read only) ----------
 var stockArea = 'All', openGroups = {};
 function areaOf(i) {
   if (i.status === 'Sold, to ship') return 'To ship';
-  return String(i.where || 'Not placed').split(' > ')[0] || 'Not placed';
+  var top = String(i.where || 'Not placed').split(' > ')[0] || 'Not placed';
+  return /not placed|^box /i.test(top) ? 'Not placed' : top; // a box that isn't on a shelf yet counts as not placed
 }
 function renderStock() {
-  var q = document.getElementById('stockQ').value.trim().toLowerCase();
-  // Short words like M, L or 9 must match a whole word, so "m" finds size M and not every name with an m in it.
-  var words = q ? q.replace(/[^a-z0-9.\-]+/g, ' ').trim().split(' ').filter(String) : [];
+  var q = document.getElementById('stockQ').value.trim();
+  var matches = makeSearch(q);
   var all = snap.items;
   var areas = {};
   all.forEach(function (i) { var a = areaOf(i); areas[a] = (areas[a] || 0) + 1; });
@@ -318,14 +416,13 @@ function renderStock() {
     return (a === 'To ship' ? -1 : b === 'To ship' ? 1 : areas[b] - areas[a]);
   }));
   if (names.indexOf(stockArea) === -1) stockArea = 'All';
+  stockNames = names;
   document.getElementById('stockChips').innerHTML = names.map(function (a) {
-    return '<button class="' + (a === stockArea ? 'on' : '') + '" onclick="pickArea(\'' + esc(a).replace(/'/g, '') + '\')">' + esc(a) + ' ' + (a === 'All' ? all.length : areas[a]) + '</button>';
+    return '<button class="' + (a === stockArea ? 'on' : '') + '" onclick="pickArea(' + names.indexOf(a) + ')">' + esc(a) + ' ' + (a === 'All' ? all.length : areas[a]) + '</button>';
   }).join('');
   var hits = all.filter(function (i) {
     if (stockArea !== 'All' && areaOf(i) !== stockArea) return false;
-    if (!words.length) return true;
-    var hay = ' ' + [i.name, i.size, i.id, i.sku, i.ebay, i.where, i.status, i.note].join(' ').toLowerCase().replace(/[^a-z0-9.\-]+/g, ' ') + ' ';
-    return words.every(function (w) { return w.length <= 2 ? hay.indexOf(' ' + w + ' ') !== -1 : hay.indexOf(w) !== -1; });
+    return matches(i);
   });
   // Group the same item in the same spot, so 37 packs of socks show as one line.
   var groups = [], byKey = {};
@@ -355,12 +452,25 @@ function renderStock() {
   stockGroups = groups;
 }
 var stockGroups = [];
-function pickArea(a) { stockArea = a; renderStock(); }
+var stockNames = [];
+function pickArea(n) { stockArea = typeof n === 'number' ? stockNames[n] || 'All' : n; renderStock(); }
 function toggleGroup(n) { var g = stockGroups[n]; if (!g) return; openGroups[g.key] = !openGroups[g.key]; renderStock(); }
 document.getElementById('stockQ').addEventListener('input', renderStock);
 
-function pickSale(n) { selSale = snap.needsLook[n]; say('Now scan the pair for this sale', 'warn'); render(); }
-function clearHand() { hand = []; render(); say('Hand cleared', ''); sub(''); }
+function pickSale(n) {
+  var s = snap.needsLook[n];
+  if (selSale === s) { selSale = null; say('Sale untapped', ''); render(); return; }
+  selSale = s; say('Now scan the pair for this sale', 'warn'); sub('Tap the sale again to untap it.'); render();
+}
+function dismissSale(n) {
+  var s = snap.needsLook[n]; if (!s) return;
+  if (!confirm('Clear this sale? Use this for things that aren\'t in the locator, like cards.')) return;
+  enqueue({ action: 'dismiss', saleRow: s.row }, 'Clear sale');
+  if (selSale === s) selSale = null;
+  snap.needsLook = snap.needsLook.filter(function (x) { return x !== s; });
+  say('Sale cleared', 'ok'); render();
+}
+function clearHand() { hand = []; lastCode = ''; render(); say('Hand cleared', ''); }
 function manualGo() {
   var v = document.getElementById('manual').value.trim();
   if (!v) return;
@@ -368,7 +478,7 @@ function manualGo() {
   lastCode = ''; onCode(v);
 }
 document.getElementById('manual').addEventListener('keydown', function (e) { if (e.key === 'Enter') manualGo(); });
-function say(t, cls) { var s = document.getElementById('status'); s.textContent = t; s.className = 'msg ' + (cls || ''); }
+function say(t, cls) { var s = document.getElementById('status'); s.textContent = t; s.className = 'msg ' + (cls || ''); sub(''); }
 function sub(t) { document.getElementById('sub').textContent = t || ''; }
 function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
 var audio;
