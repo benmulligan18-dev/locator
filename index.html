@@ -29,6 +29,17 @@
   dialog { background:var(--card); color:var(--text); border:0; border-radius:14px; width:90%; }
   dialog input { margin:6px 0; }
   .big { font-size:22px; font-weight:700; }
+  .chips { display:flex; gap:6px; overflow-x:auto; padding:8px 0 2px; }
+  .chips button { flex:none; padding:8px 12px; border:0; border-radius:16px; background:#3a3a3c; color:var(--text); font-size:14px; }
+  .chips button.on { background:var(--accent); }
+  .grp { padding:10px 0; border-bottom:1px solid #2c2c2e; }
+  .grp:last-child { border-bottom:0; }
+  .grp .top { display:flex; justify-content:space-between; gap:8px; }
+  .grp .name { font-size:16px; font-weight:600; }
+  .grp .count { flex:none; font-size:16px; font-weight:700; }
+  .grp .where { font-size:15px; margin-top:2px; }
+  .grp .more { display:none; margin-top:6px; }
+  .grp.open .more { display:block; }
 </style>
 </head>
 <body>
@@ -36,11 +47,12 @@
   <button id="t-move" class="on" onclick="setTab('move')">Move</button>
   <button id="t-ship" onclick="setTab('ship')">Ship</button>
   <button id="t-find" onclick="setTab('find')">Find</button>
+  <button id="t-stock" onclick="setTab('stock')">Stock</button>
 </header>
 <div id="cam"></div>
 <main>
-  <div class="card"><div id="status" class="msg">Starting camera...</div><div id="sub" class="muted"></div></div>
-  <div class="card inline"><input id="manual" placeholder="Type a code or search" autocapitalize="characters" autocomplete="off"><button class="small" onclick="manualGo()">Go</button></div>
+  <div class="card scanonly"><div id="status" class="msg">Starting camera...</div><div id="sub" class="muted"></div></div>
+  <div class="card inline scanonly"><input id="manual" placeholder="Type a code or search" autocapitalize="characters" autocomplete="off"><button class="small" onclick="manualGo()">Go</button></div>
   <section id="v-move">
     <div class="card"><div class="row"><b>In hand</b><button class="small" onclick="clearHand()">Clear</button></div><div id="hand" class="muted">Scan pairs or a box, then scan where they go.</div></div>
   </section>
@@ -50,6 +62,14 @@
   </section>
   <section id="v-find" hidden>
     <div class="card" id="found"><span class="muted">Scan any label or type a name to see where it is.</span></div>
+  </section>
+  <section id="v-stock" hidden>
+    <div class="card">
+      <input id="stockQ" type="search" placeholder="Search name, size, style code, SKU or label" autocomplete="off" autocorrect="off" spellcheck="false">
+      <div class="chips" id="stockChips"></div>
+      <div class="muted" id="stockSum" style="margin-top:6px"></div>
+    </div>
+    <div class="card" id="stockList"></div>
   </section>
 </main>
 <div id="queue"></div>
@@ -93,7 +113,7 @@ function api(body) {
 function refresh() {
   if (!API) return Promise.resolve();
   return api({ action: 'snapshot' }).then(function (s) {
-    if (s.ok) { snap = s; render(); } else say(s.error, 'bad');
+    if (s.ok) { snap = s; render(); if (tab === 'stock') renderStock(); } else say(s.error, 'bad');
   }).catch(function () { say('No signal. Moves are saved and will send later.', 'warn'); });
 }
 function enqueue(op, label) {
@@ -250,10 +270,16 @@ function addSave() {
 // ---------- Screen ----------
 function setTab(t) {
   tab = t;
-  ['move', 'ship', 'find'].forEach(function (x) {
+  ['move', 'ship', 'find', 'stock'].forEach(function (x) {
     document.getElementById('t-' + x).className = x === t ? 'on' : '';
     document.getElementById('v-' + x).hidden = x !== t;
   });
+  // The Stock tab is for reading, so it hides the camera to give the list room.
+  var reading = t === 'stock';
+  document.getElementById('cam').style.display = reading ? 'none' : '';
+  Array.prototype.forEach.call(document.querySelectorAll('.scanonly'), function (el) { el.style.display = reading ? 'none' : ''; });
+  try { if (window.cam && cam.getState && cam.getState() === 2 && reading) cam.pause(true); else if (window.cam && cam.getState && cam.getState() === 3 && !reading) cam.resume(); } catch (e) {}
+  if (reading) { renderStock(); return; }
   say({ move: 'Move: scan pairs or a box, then where they go', ship: 'Ship: scan each pair as you pull it', find: 'Find: scan a label or type a name' }[t], '');
   sub(''); render();
 }
@@ -270,6 +296,64 @@ function render() {
     return '<div class="row' + (selSale === s ? ' sel' : '') + '" onclick="pickSale(' + n + ')"><span>' + esc(s.title) + '<br><span class="muted">' + esc(s.platform) + ' · ' + esc(s.logged) + '</span></span></div>';
   }).join('') || '<div class="muted">None.</div>';
 }
+// ---------- Stock list (read only) ----------
+var stockArea = 'All', openGroups = {};
+function areaOf(i) {
+  if (i.status === 'Sold, to ship') return 'To ship';
+  return String(i.where || 'Not placed').split(' > ')[0] || 'Not placed';
+}
+function renderStock() {
+  var q = document.getElementById('stockQ').value.trim().toLowerCase();
+  // Short words like M, L or 9 must match a whole word, so "m" finds size M and not every name with an m in it.
+  var words = q ? q.replace(/[^a-z0-9.\-]+/g, ' ').trim().split(' ').filter(String) : [];
+  var all = snap.items;
+  var areas = {};
+  all.forEach(function (i) { var a = areaOf(i); areas[a] = (areas[a] || 0) + 1; });
+  var names = ['All'].concat(Object.keys(areas).sort(function (a, b) {
+    return (a === 'To ship' ? -1 : b === 'To ship' ? 1 : areas[b] - areas[a]);
+  }));
+  if (names.indexOf(stockArea) === -1) stockArea = 'All';
+  document.getElementById('stockChips').innerHTML = names.map(function (a) {
+    return '<button class="' + (a === stockArea ? 'on' : '') + '" onclick="pickArea(\'' + esc(a).replace(/'/g, '') + '\')">' + esc(a) + ' ' + (a === 'All' ? all.length : areas[a]) + '</button>';
+  }).join('');
+  var hits = all.filter(function (i) {
+    if (stockArea !== 'All' && areaOf(i) !== stockArea) return false;
+    if (!words.length) return true;
+    var hay = ' ' + [i.name, i.size, i.id, i.sku, i.ebay, i.where, i.status, i.note].join(' ').toLowerCase().replace(/[^a-z0-9.\-]+/g, ' ') + ' ';
+    return words.every(function (w) { return w.length <= 2 ? hay.indexOf(' ' + w + ' ') !== -1 : hay.indexOf(w) !== -1; });
+  });
+  // Group the same item in the same spot, so 37 packs of socks show as one line.
+  var groups = [], byKey = {};
+  hits.forEach(function (i) {
+    var k = [i.name, i.size, i.status, i.where].join('|');
+    if (!byKey[k]) { byKey[k] = { key: k, first: i, ids: [] }; groups.push(byKey[k]); }
+    byKey[k].ids.push(i);
+  });
+  groups.sort(function (a, b) {
+    var sa = a.first.status === 'Sold, to ship' ? 0 : 1, sb = b.first.status === 'Sold, to ship' ? 0 : 1;
+    return sa - sb || String(a.first.name).localeCompare(String(b.first.name)) || String(a.first.size).localeCompare(String(b.first.size), undefined, { numeric: true });
+  });
+  document.getElementById('stockSum').textContent = hits.length + ' item' + (hits.length === 1 ? '' : 's') + ' in ' + groups.length + ' line' + (groups.length === 1 ? '' : 's') + '. Tap a line for its labels.';
+  document.getElementById('stockList').innerHTML = groups.length ? groups.map(function (g, n) {
+    var i = g.first, toShip = i.status === 'Sold, to ship';
+    var labels = g.ids.map(function (x) { return x.id; });
+    var extra = [];
+    if (i.sku) extra.push('SKU ' + esc(i.sku));
+    if (i.ebay) extra.push('eBay item ' + esc(i.ebay));
+    return '<div class="grp' + (openGroups[g.key] ? ' open' : '') + '" onclick="toggleGroup(' + n + ')" data-key="' + esc(g.key) + '">' +
+      '<div class="top"><span class="name">' + esc(i.name) + '</span><span class="count' + (toShip ? ' warn' : '') + '">' + (toShip ? 'To ship' : 'x' + g.ids.length) + '</span></div>' +
+      '<div class="muted">' + (i.size ? 'Size ' + esc(i.size) : 'No size') + (toShip && g.ids.length > 1 ? ' · ' + g.ids.length + ' to ship' : '') + '</div>' +
+      '<div class="where ' + (toShip ? 'warn' : '') + '">' + esc(i.where || 'Not placed') + '</div>' +
+      '<div class="more muted">Labels: ' + labels.map(esc).join(', ') + (extra.length ? '<br>' + extra.join(' · ') : '') + (i.note ? '<br>' + esc(i.note) : '') + '</div>' +
+      '</div>';
+  }).join('') : '<span class="muted">Nothing matches' + (q ? ' "' + esc(q) + '"' : '') + '.</span>';
+  stockGroups = groups;
+}
+var stockGroups = [];
+function pickArea(a) { stockArea = a; renderStock(); }
+function toggleGroup(n) { var g = stockGroups[n]; if (!g) return; openGroups[g.key] = !openGroups[g.key]; renderStock(); }
+document.getElementById('stockQ').addEventListener('input', renderStock);
+
 function pickSale(n) { selSale = snap.needsLook[n]; say('Now scan the pair for this sale', 'warn'); render(); }
 function clearHand() { hand = []; render(); say('Hand cleared', ''); sub(''); }
 function manualGo() {
@@ -303,7 +387,7 @@ if (!API || !KEY) {
   try {
     var cam = new Html5Qrcode('cam', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE], verbose: false });
     cam.start({ facingMode: 'environment' }, { fps: 10, qrbox: function (w, h) { var s = Math.floor(Math.min(w, h) * 0.7); return { width: s, height: s }; } }, onCode, function () {})
-      .then(function () { setTab('move'); })
+      .then(function () { if (tab === 'move') setTab('move'); })
       .catch(function (e) { say('Camera is off', 'warn'); sub('Allow camera access for this page, or type codes in the box. ' + e); });
   } catch (e) { say('Camera is off', 'warn'); sub('Type codes in the box instead.'); }
 }
