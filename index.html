@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>Locator</title>
+<style>
+  :root { --bg:#111; --card:#1d1d1f; --text:#f2f2f2; --muted:#9a9a9f; --ok:#34c759; --bad:#ff453a; --warn:#ffcc00; --accent:#0a84ff; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:-apple-system, system-ui, sans-serif; background:var(--bg); color:var(--text); }
+  header { display:flex; gap:6px; padding:8px; position:sticky; top:0; background:var(--bg); z-index:5; }
+  header button { flex:1; padding:12px 0; font-size:17px; border:0; border-radius:10px; background:var(--card); color:var(--text); }
+  header button.on { background:var(--accent); }
+  #cam { width:100%; max-height:42vh; overflow:hidden; background:#000; }
+  #cam video { width:100% !important; }
+  main { padding:10px; }
+  .card { background:var(--card); border-radius:12px; padding:12px; margin-bottom:10px; }
+  .msg { font-size:18px; font-weight:600; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); } .warn { color:var(--warn); }
+  .muted { color:var(--muted); font-size:14px; }
+  .row { display:flex; justify-content:space-between; align-items:center; padding:8px 0; border-bottom:1px solid #2c2c2e; gap:8px; }
+  .row:last-child { border-bottom:0; }
+  .row.sel { background:#16324f; border-radius:8px; padding:8px; }
+  button.small { padding:8px 12px; border:0; border-radius:8px; background:#3a3a3c; color:var(--text); font-size:15px; }
+  input { width:100%; padding:12px; font-size:17px; border-radius:10px; border:1px solid #3a3a3c; background:#000; color:var(--text); }
+  .inline { display:flex; gap:8px; } .inline input { flex:1; }
+  #queue { position:fixed; bottom:0; left:0; right:0; padding:8px; text-align:center; font-size:14px; background:#2c2c2e; display:none; }
+  dialog { background:var(--card); color:var(--text); border:0; border-radius:14px; width:90%; }
+  dialog input { margin:6px 0; }
+  .big { font-size:22px; font-weight:700; }
+</style>
+</head>
+<body>
+<header>
+  <button id="t-move" class="on" onclick="setTab('move')">Move</button>
+  <button id="t-ship" onclick="setTab('ship')">Ship</button>
+  <button id="t-find" onclick="setTab('find')">Find</button>
+</header>
+<div id="cam"></div>
+<main>
+  <div class="card"><div id="status" class="msg">Starting camera...</div><div id="sub" class="muted"></div></div>
+  <div class="card inline"><input id="manual" placeholder="Type a code or search" autocapitalize="characters" autocomplete="off"><button class="small" onclick="manualGo()">Go</button></div>
+  <section id="v-move">
+    <div class="card"><div class="row"><b>In hand</b><button class="small" onclick="clearHand()">Clear</button></div><div id="hand" class="muted">Scan pairs or a box, then scan where they go.</div></div>
+  </section>
+  <section id="v-ship" hidden>
+    <div class="card"><b>To grab and ship</b><div id="toship"></div></div>
+    <div class="card"><b>Sales to match</b><div class="muted">Tap a sale, then scan the pair that sold.</div><div id="look"></div></div>
+  </section>
+  <section id="v-find" hidden>
+    <div class="card" id="found"><span class="muted">Scan any label or type a name to see where it is.</span></div>
+  </section>
+</main>
+<div id="queue"></div>
+
+<dialog id="addDlg">
+  <div class="big" id="addId"></div>
+  <div class="muted">New pair. What is it?</div>
+  <input id="addName" placeholder="Name, like Adidas Ultraboost black">
+  <input id="addSize" placeholder="Size, like 10 or W8.5">
+  <input id="addSku" placeholder="eBay custom label, if it has one (optional)" autocapitalize="characters">
+  <div class="inline" style="margin-top:8px"><button class="small" onclick="addCancel()">Cancel</button><button class="small" style="background:var(--accent)" onclick="addSave()">Add</button></div>
+</dialog>
+
+<script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
+<script>
+// ---------- Settings saved on this phone ----------
+(function readHash() {
+  var h = new URLSearchParams(location.hash.slice(1));
+  if (h.get('u') && h.get('k')) {
+    localStorage.setItem('api', h.get('u'));
+    localStorage.setItem('key', h.get('k'));
+    history.replaceState(null, '', location.pathname);
+  }
+})();
+var API = localStorage.getItem('api'), KEY = localStorage.getItem('key');
+
+var tab = 'move', hand = [], snap = { items: [], locations: [], needsLook: [] }, selSale = null;
+var queue = JSON.parse(localStorage.getItem('queue') || '[]'), sending = false;
+var lastCode = '', lastAt = 0;
+
+// ---------- Server ----------
+function api(body) {
+  body.key = KEY;
+  return fetch(API, { method: 'POST', body: JSON.stringify(body) })
+    .then(function (r) { return r.json(); });
+}
+function refresh() {
+  if (!API) return Promise.resolve();
+  return api({ action: 'snapshot' }).then(function (s) {
+    if (s.ok) { snap = s; render(); } else say(s.error, 'bad');
+  }).catch(function () { say('No signal. Moves are saved and will send later.', 'warn'); });
+}
+function enqueue(op, label) {
+  op.label = label; queue.push(op); saveQueue(); pump();
+}
+function saveQueue() {
+  localStorage.setItem('queue', JSON.stringify(queue));
+  var q = document.getElementById('queue');
+  q.style.display = queue.length ? 'block' : 'none';
+  q.textContent = queue.length + ' waiting to send' + (sending ? '...' : '. Tap to retry.');
+  q.onclick = pump;
+}
+function pump() {
+  if (sending || !queue.length) return;
+  sending = true; saveQueue();
+  var op = queue[0];
+  api(Object.assign({}, op)).then(function (r) {
+    queue.shift(); sending = false; saveQueue();
+    if (!r.ok) { say(op.label + ' failed: ' + r.error, 'bad'); buzz(false); }
+    if (queue.length) pump(); else refresh();
+  }).catch(function () { sending = false; saveQueue(); setTimeout(pump, 15000); });
+}
+
+// ---------- Lookups on the saved copy ----------
+function item(id) { return snap.items.filter(function (i) { return i.id === id; })[0]; }
+function loc(id) { return snap.locations.filter(function (l) { return l.id === id; })[0]; }
+function kindOf(code) {
+  if (item(code)) return 'item';
+  var l = loc(code);
+  if (l) return l.type === 'Box' ? 'box' : 'place';
+  if (/^P\d{4}$/.test(code)) return 'newitem';
+  if (/^B\d{3}$/.test(code)) return 'box';
+  return 'unknown';
+}
+function nameOf(code) {
+  var i = item(code); if (i) return i.name + (i.size ? ' (' + i.size + ')' : '');
+  var l = loc(code); if (l) return l.where || l.name;
+  if (/^B\d{3}$/.test(code)) return 'Box ' + code.slice(1);
+  return code;
+}
+function contents(code) {
+  var inside = snap.items.filter(function (i) { return i.in === code; });
+  snap.locations.filter(function (l) { return l.in === code; }).forEach(function (b) {
+    inside = inside.concat(snap.items.filter(function (i) { return i.in === b.id; }));
+  });
+  return inside;
+}
+
+// ---------- Scanning ----------
+function onCode(raw) {
+  var code = String(raw).trim().toUpperCase();
+  var now = Date.now();
+  if (code === lastCode && now - lastAt < 2500) return;
+  lastCode = code; lastAt = now;
+  if (tab === 'move') moveScan(code);
+  else if (tab === 'ship') shipScan(code);
+  else findScan(code);
+}
+
+function moveScan(code) {
+  var k = kindOf(code);
+  if (k === 'unknown') { say(code + ' is not a locator label.', 'bad'); buzz(false); return; }
+  if (k === 'newitem') { openAdd(code); return; }
+  if (k === 'place' || (k === 'box' && hand.length && hand.every(function (h) { return h.kind === 'item'; }))) {
+    if (!hand.length) { say(nameOf(code), ''); sub('Hand is empty. Scan pairs or a box first.'); return; }
+    var codes = hand.map(function (h) { return h.code; });
+    enqueue({ action: 'move', codes: codes, dest: code }, 'Move to ' + nameOf(code));
+    applyMove(codes, code);
+    say(codes.length + ' moved to ' + nameOf(code), 'ok'); sub(''); buzz(true);
+    hand = []; render(); return;
+  }
+  if (hand.some(function (h) { return h.code === code; })) { say('Already in hand', 'warn'); return; }
+  var i = item(code);
+  if (i && i.status !== 'In stock') { say(code + ' is ' + i.status.toLowerCase(), 'warn'); sub('Picked up anyway.'); }
+  hand.push({ code: code, kind: k });
+  say('Picked up ' + nameOf(code), 'ok');
+  sub(k === 'box' ? contents(code).length + ' items inside. Now scan a shelf row or area.' : 'Scan more, or scan the box, shelf row or area it goes to.');
+  buzz(true); render();
+}
+
+function applyMove(codes, dest) {
+  codes.forEach(function (c) {
+    var i = item(c); if (i) { i.in = dest; i.where = nameOf(dest); }
+    var l = loc(c); if (l) { l.in = dest; }
+  });
+}
+
+function shipScan(code) {
+  var i = item(code);
+  if (!i) { say(kindOf(code) === 'newitem' ? code + ' is not in stock. It was never added, or it already shipped.' : 'Scan the pair label, not a box or shelf.', 'bad'); buzz(false); return; }
+  if (selSale) {
+    if (i.status !== 'In stock') { say(code + ' is ' + i.status.toLowerCase() + '. Pick another pair.', 'bad'); buzz(false); return; }
+    enqueue({ action: 'ship', id: code, saleRow: selSale.row }, 'Ship ' + code);
+    snap.needsLook = snap.needsLook.filter(function (s) { return s !== selSale; });
+    selSale = null;
+  } else if (i.status === 'In stock') {
+    say('STOP: ' + i.name + ' has not sold.', 'bad'); sub('Do not ship this one.'); buzz(false); return;
+  } else {
+    enqueue({ action: 'ship', id: code }, 'Ship ' + code);
+  }
+  snap.items = snap.items.filter(function (x) { return x.id !== code; });
+  say('Scanned out: ' + i.name, 'ok'); sub('Taken out of ' + (i.where || 'its spot') + '. Pack it.'); buzz(true); render();
+}
+
+function findScan(code) {
+  var box = document.getElementById('found');
+  var k = kindOf(code);
+  if (k === 'item') {
+    var i = item(code);
+    box.innerHTML = '<div class="big">' + esc(i.name) + '</div><div class="muted">' + code + (i.size ? ' · size ' + esc(i.size) : '') + ' · ' + esc(i.status) + '</div><p class="msg">' + esc(i.where || 'Not placed') + '</p>' +
+      (i.status === 'In stock' ? '<button class="small" onclick="markSold(\'' + code + '\')">Mark sold (sold in person)</button>' : '');
+  } else if (k === 'box' || k === 'place') {
+    var list = contents(code);
+    box.innerHTML = '<div class="big">' + esc(nameOf(code)) + '</div><div class="muted">' + list.length + ' items</div>' +
+      list.map(function (x) { return '<div class="row"><span>' + esc(x.name) + (x.size ? ' (' + esc(x.size) + ')' : '') + '</span><span class="muted">' + x.id + '</span></div>'; }).join('');
+  } else {
+    var q = code.toLowerCase();
+    var hits = snap.items.filter(function (x) { return (x.name + ' ' + x.size + ' ' + x.id).toLowerCase().indexOf(q) !== -1; });
+    box.innerHTML = hits.length ? hits.map(function (x) { return '<div class="row"><span>' + esc(x.name) + (x.size ? ' (' + esc(x.size) + ')' : '') + '<br><span class="muted">' + esc(x.where || 'Not placed') + '</span></span><span class="muted">' + x.id + '</span></div>'; }).join('') : '<span class="muted">Nothing found for ' + esc(code) + '.</span>';
+  }
+}
+
+function markSold(id) {
+  enqueue({ action: 'sold', id: id, note: 'Sold in person' }, 'Mark sold ' + id);
+  var i = item(id); if (i) i.status = 'Sold, to ship';
+  findScan(id);
+}
+
+// ---------- New pair ----------
+var addCode = null;
+function openAdd(code) {
+  addCode = code;
+  document.getElementById('addId').textContent = code;
+  document.getElementById('addName').value = '';
+  document.getElementById('addSize').value = '';
+  document.getElementById('addSku').value = '';
+  document.getElementById('addDlg').showModal();
+  document.getElementById('addName').focus();
+}
+function addCancel() { document.getElementById('addDlg').close(); addCode = null; }
+function addSave() {
+  var name = document.getElementById('addName').value.trim();
+  var size = document.getElementById('addSize').value.trim();
+  var sku = document.getElementById('addSku').value.trim().toUpperCase();
+  if (!name) return;
+  enqueue({ action: 'add', id: addCode, name: name, size: size, sku: sku }, 'Add ' + addCode);
+  snap.items.push({ id: addCode, name: name, size: size, status: 'In stock', in: '', where: 'Not placed' });
+  document.getElementById('addDlg').close();
+  hand.push({ code: addCode, kind: 'item' });
+  say('Added and picked up ' + name, 'ok'); sub('Now scan the box or spot it goes in.'); buzz(true);
+  addCode = null; render();
+}
+
+// ---------- Screen ----------
+function setTab(t) {
+  tab = t;
+  ['move', 'ship', 'find'].forEach(function (x) {
+    document.getElementById('t-' + x).className = x === t ? 'on' : '';
+    document.getElementById('v-' + x).hidden = x !== t;
+  });
+  say({ move: 'Move: scan pairs or a box, then where they go', ship: 'Ship: scan each pair as you pull it', find: 'Find: scan a label or type a name' }[t], '');
+  sub(''); render();
+}
+function render() {
+  document.getElementById('hand').innerHTML = hand.length ? hand.map(function (h) {
+    return '<div class="row"><span>' + esc(nameOf(h.code)) + '</span><span class="muted">' + h.code + '</span></div>';
+  }).join('') : 'Scan pairs or a box, then scan where they go.';
+  var sold = snap.items.filter(function (i) { return i.status === 'Sold, to ship'; });
+  sold.sort(function (a, b) { return String(a.where).localeCompare(String(b.where)); });
+  document.getElementById('toship').innerHTML = sold.length ? sold.map(function (i) {
+    return '<div class="row"><span>' + esc(i.name) + (i.size ? ' (' + esc(i.size) + ')' : '') + '<br><span class="msg">' + esc(i.where || 'Not placed') + '</span></span><span class="muted">' + i.id + '</span></div>';
+  }).join('') : '<div class="muted">Nothing to ship right now.</div>';
+  document.getElementById('look').innerHTML = snap.needsLook.map(function (s, n) {
+    return '<div class="row' + (selSale === s ? ' sel' : '') + '" onclick="pickSale(' + n + ')"><span>' + esc(s.title) + '<br><span class="muted">' + esc(s.platform) + ' · ' + esc(s.logged) + '</span></span></div>';
+  }).join('') || '<div class="muted">None.</div>';
+}
+function pickSale(n) { selSale = snap.needsLook[n]; say('Now scan the pair for this sale', 'warn'); render(); }
+function clearHand() { hand = []; render(); say('Hand cleared', ''); sub(''); }
+function manualGo() {
+  var v = document.getElementById('manual').value.trim();
+  if (!v) return;
+  document.getElementById('manual').value = '';
+  lastCode = ''; onCode(v);
+}
+document.getElementById('manual').addEventListener('keydown', function (e) { if (e.key === 'Enter') manualGo(); });
+function say(t, cls) { var s = document.getElementById('status'); s.textContent = t; s.className = 'msg ' + (cls || ''); }
+function sub(t) { document.getElementById('sub').textContent = t || ''; }
+function esc(s) { return String(s == null ? '' : s).replace(/[&<>"']/g, function (c) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]; }); }
+var audio;
+function buzz(good) {
+  try {
+    audio = audio || new (window.AudioContext || window.webkitAudioContext)();
+    var o = audio.createOscillator(), g = audio.createGain();
+    o.frequency.value = good ? 880 : 220; g.gain.value = 0.15;
+    o.connect(g); g.connect(audio.destination); o.start(); o.stop(audio.currentTime + (good ? 0.08 : 0.35));
+  } catch (e) {}
+  if (navigator.vibrate) navigator.vibrate(good ? 40 : [80, 60, 80]);
+}
+
+// ---------- Start ----------
+if (!API || !KEY) {
+  say('Not set up yet', 'bad');
+  sub('Open the link from your Sheet (Locator > 3. Show my scan page link) once on this phone.');
+} else {
+  saveQueue(); pump(); refresh();
+  setInterval(function () { if (!document.hidden && !queue.length) refresh(); }, 60000);
+  try {
+    var cam = new Html5Qrcode('cam', { formatsToSupport: [Html5QrcodeSupportedFormats.QR_CODE], verbose: false });
+    cam.start({ facingMode: 'environment' }, { fps: 10, qrbox: function (w, h) { var s = Math.floor(Math.min(w, h) * 0.7); return { width: s, height: s }; } }, onCode, function () {})
+      .then(function () { setTab('move'); })
+      .catch(function (e) { say('Camera is off', 'warn'); sub('Allow camera access for this page, or type codes in the box. ' + e); });
+  } catch (e) { say('Camera is off', 'warn'); sub('Type codes in the box instead.'); }
+}
+</script>
+</body>
+</html>
